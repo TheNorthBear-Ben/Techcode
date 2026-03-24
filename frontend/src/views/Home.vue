@@ -215,6 +215,7 @@ async function launch() {
     const res = await graphApi.generateOntology(formData)
     const projectId = res.data?.project_id
     if (projectId) {
+      // Navigate immediately — Process.vue connects to SSE stream_url for live updates
       router.push({ name: 'Process', params: { projectId } })
     }
   } catch (e) {

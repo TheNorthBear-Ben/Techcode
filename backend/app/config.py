@@ -51,6 +51,27 @@ class Config:
     REPORT_REFLECTION_ROUNDS = 3
     REPORT_TEMPERATURE = 0.7
 
+    # ── Scale Infrastructure ──────────────────────────────────────────────────
+    # Redis (job queue + shared state)
+    REDIS_URL = os.environ.get('REDIS_URL', 'redis://localhost:6379/0')
+
+    # Celery
+    CELERY_BROKER_URL = os.environ.get('CELERY_BROKER_URL', REDIS_URL)
+    CELERY_RESULT_BACKEND = os.environ.get('CELERY_RESULT_BACKEND', REDIS_URL)
+
+    # PostgreSQL (persistent storage)
+    DATABASE_URL = os.environ.get('DATABASE_URL', 'sqlite:///beemint.db')
+    SQLALCHEMY_DATABASE_URI = DATABASE_URL
+    SQLALCHEMY_TRACK_MODIFICATIONS = False
+    SQLALCHEMY_ENGINE_OPTIONS = {
+        'pool_size': 10,
+        'pool_recycle': 300,
+        'pool_pre_ping': True,
+    }
+
+    # Worker concurrency
+    CELERY_WORKER_CONCURRENCY = int(os.environ.get('CELERY_WORKER_CONCURRENCY', 4))
+
     @classmethod
     def validate(cls) -> list:
         errors = []

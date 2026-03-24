@@ -1,14 +1,12 @@
 """
-Beemint.ai — Graph API Routes
+Beemint.ai — Graph API Routes (Scale version: dispatches Celery tasks)
 """
 import os
-import threading
 from flask import Blueprint, request, jsonify
 
 from app.config import Config
-from app.models.project import ProjectManager, ProjectStatus
-from app.models.task import task_manager, TaskStatus
-from app.utils.file_parser import FileParser
+from app.database import db
+from app.models.db_models import Project
 from app.utils.logger import get_logger
 
 bp = Blueprint('graph', __name__)
@@ -23,11 +21,10 @@ def error(msg, code=400):
     return jsonify({'success': False, 'error': str(msg)}), code
 
 
-# ── Ontology Generation ──────────────────────────────────────────────────────
+# ── Ontology + Graph Build ───────────────────────────────────────────────────
 
 @bp.route('/ontology/generate', methods=['POST'])
 def generate_ontology():
-    """Accept file uploads + requirement, extract text, generate ontology."""
     if 'files' not in request.files:
         return error('No files uploaded')
     requirement = request.form.get('requirement', '').strip()
@@ -38,91 +35,51 @@ def generate_ontology():
     if not files:
         return error('No files provided')
 
-    # Create project
-    project = ProjectManager.create_project(
-        name=f'Project {len(files)} docs',
-        requirement=requirement
+    # Create project in DB
+    project = Project(
+        name=f'Project — {files[0].filename}',
+        requirement=requirement,
+        status='extracting',
+        file_meta=[]
+    )
+    db.session.add(project)
+    db.session.commit()
+
+    # Save uploaded files
+    project_dir = os.path.join(Config.UPLOAD_FOLDER, project.id)
+    os.makedirs(project_dir, exist_ok=True)
+    file_paths = []
+    file_meta = []
+
+    for f in files:
+        import uuid
+        safe_name = f'{uuid.uuid4().hex[:8]}_{f.filename}'
+        dest = os.path.join(project_dir, safe_name)
+        f.save(dest)
+        file_paths.append(dest)
+        file_meta.append({'filename': safe_name, 'original': f.filename,
+                          'path': dest, 'size': os.path.getsize(dest)})
+
+    project.file_meta = file_meta
+    db.session.commit()
+
+    # Dispatch to Celery worker — returns immediately
+    from app.tasks.graph_tasks import run_ontology_and_build
+    task = run_ontology_and_build.apply_async(
+        args=[project.id, file_paths, requirement],
+        queue='graph'
     )
 
-    def run_async():
-        try:
-            # Save files
-            saved_files = []
-            for f in files:
-                info = ProjectManager.save_file_to_project(project.id, f)
-                saved_files.append(info)
-            project.files = saved_files
-            project.status = ProjectStatus.EXTRACTING.value
-            ProjectManager.save_project(project)
+    project.build_task_id = task.id
+    db.session.commit()
 
-            # Extract text
-            texts = []
-            for info in saved_files:
-                try:
-                    text = FileParser.extract_text(info['path'])
-                    texts.append(text)
-                except Exception as e:
-                    logger.warning(f'Extract failed for {info["original"]}: {e}')
+    logger.info(f'Graph task dispatched: project={project.id} task={task.id}')
+    return success({
+        'project_id': project.id,
+        'task_id': task.id,
+        'stream_url': f'/api/events/progress/{task.id}'  # SSE endpoint
+    })
 
-            combined = '\n\n---\n\n'.join(texts)
-            ProjectManager.save_extracted_text(project.id, combined)
-
-            # Generate ontology
-            from app.services.ontology_generator import OntologyGenerator
-            gen = OntologyGenerator()
-            ontology = gen.generate(texts, requirement)
-            project.ontology = ontology
-            project.status = ProjectStatus.ONTOLOGY_READY.value
-            ProjectManager.save_project(project)
-            logger.info(f'Ontology ready for project {project.id}')
-
-            # Auto-start graph build
-            _start_graph_build(project.id)
-
-        except Exception as e:
-            logger.error(f'Ontology generation failed: {e}')
-            project.status = ProjectStatus.FAILED.value
-            project.errors.append(str(e))
-            ProjectManager.save_project(project)
-
-    thread = threading.Thread(target=run_async, daemon=True)
-    thread.start()
-
-    return success({'project_id': project.id, 'status': 'processing'})
-
-
-def _start_graph_build(project_id: str):
-    project = ProjectManager.get_project(project_id)
-    if not project or not project.ontology:
-        return
-
-    text = ProjectManager.get_extracted_text(project_id) or ''
-    task = task_manager.create_task('graph_build', {'project_id': project_id})
-    project.build_task_id = task.task_id
-    project.status = ProjectStatus.BUILDING.value
-    ProjectManager.save_project(project)
-
-    from app.services.graph_builder import GraphBuilderService
-    builder = GraphBuilderService()
-    builder.build_graph_async(
-        project_id=project_id,
-        graph_id=f'beemint_{project_id}',
-        text=text,
-        ontology=project.ontology,
-        task_id=task.task_id,
-        progress_callback=lambda pct, msg: _on_build_progress(project_id, pct, msg)
-    )
-
-
-def _on_build_progress(project_id: str, pct: float, msg: str):
-    if pct >= 100:
-        project = ProjectManager.get_project(project_id)
-        if project:
-            project.status = ProjectStatus.READY.value
-            ProjectManager.save_project(project)
-
-
-# ── Graph Build ──────────────────────────────────────────────────────────────
 
 @bp.route('/build', methods=['POST'])
 def build_graph():
@@ -131,67 +88,83 @@ def build_graph():
     if not project_id:
         return error('project_id required')
 
-    project = ProjectManager.get_project(project_id)
+    project = db.session.get(Project, project_id)
     if not project:
         return error('Project not found', 404)
     if not project.ontology:
         return error('Ontology not yet generated')
 
-    task = task_manager.create_task('graph_build', {'project_id': project_id})
-    project.build_task_id = task.task_id
-    project.status = ProjectStatus.BUILDING.value
-    ProjectManager.save_project(project)
+    text_path = os.path.join(Config.UPLOAD_FOLDER, project_id, 'extracted_text.txt')
+    if not os.path.exists(text_path):
+        return error('Extracted text not found')
 
-    text = ProjectManager.get_extracted_text(project_id) or ''
-    from app.services.graph_builder import GraphBuilderService
-    builder = GraphBuilderService()
-    builder.build_graph_async(project_id, f'beemint_{project_id}', text,
-                               project.ontology, task.task_id,
-                               lambda pct, msg: _on_build_progress(project_id, pct, msg))
-
-    return success({'task_id': task.task_id})
+    from app.tasks.graph_tasks import run_ontology_and_build
+    file_paths = [info['path'] for info in (project.file_meta or [])]
+    task = run_ontology_and_build.apply_async(
+        args=[project_id, file_paths, project.requirement],
+        queue='graph'
+    )
+    project.build_task_id = task.id
+    db.session.commit()
+    return success({'task_id': task.id, 'stream_url': f'/api/events/progress/{task.id}'})
 
 
 # ── Task Status ──────────────────────────────────────────────────────────────
 
 @bp.route('/task/<task_id>', methods=['GET'])
 def get_task(task_id):
-    task = task_manager.get_task(task_id)
-    if not task:
-        return error('Task not found', 404)
-    return success(task.to_dict())
+    from app.utils.redis_client import get_progress
+    progress = get_progress(task_id)
+    if progress:
+        return success(progress)
+    # Fallback: query Celery
+    from app.celery_app import celery
+    result = celery.AsyncResult(task_id)
+    return success({
+        'task_id': task_id,
+        'status': result.status.lower(),
+        'progress': 100 if result.successful() else 0
+    })
 
 
-@bp.route('/tasks', methods=['GET'])
-def list_tasks():
-    return success([t.to_dict() for t in task_manager.list_tasks()])
-
-
-# ── Project ──────────────────────────────────────────────────────────────────
+# ── Projects ─────────────────────────────────────────────────────────────────
 
 @bp.route('/project/<project_id>', methods=['GET'])
 def get_project(project_id):
-    project = ProjectManager.get_project(project_id)
-    if not project:
+    p = db.session.get(Project, project_id)
+    if not p:
         return error('Project not found', 404)
-    return success(project.to_dict())
+    return success(p.to_dict())
 
 
 @bp.route('/projects', methods=['GET'])
 def list_projects():
-    return success([p.to_dict() for p in ProjectManager.list_projects()])
+    projects = Project.query.order_by(Project.created_at.desc()).all()
+    return success([p.to_dict() for p in projects])
 
 
 @bp.route('/project/<project_id>', methods=['DELETE'])
 def delete_project(project_id):
-    ok = ProjectManager.delete_project(project_id)
-    return success({'deleted': ok})
+    p = db.session.get(Project, project_id)
+    if p:
+        import shutil
+        project_dir = os.path.join(Config.UPLOAD_FOLDER, project_id)
+        if os.path.exists(project_dir):
+            shutil.rmtree(project_dir)
+        db.session.delete(p)
+        db.session.commit()
+    return success({'deleted': True})
 
 
 # ── Graph Data ───────────────────────────────────────────────────────────────
 
 @bp.route('/data/<graph_id>', methods=['GET'])
 def get_graph_data(graph_id):
+    from app.utils.redis_client import cache_get, cache_set
+    cached = cache_get(f'graph:{graph_id}')
+    if cached:
+        return success(cached)
+
     try:
         import asyncio
         from app.services.graph_builder import GraphBuilderService
@@ -199,6 +172,7 @@ def get_graph_data(graph_id):
         loop = asyncio.new_event_loop()
         data = loop.run_until_complete(builder.get_graph_data(graph_id))
         loop.close()
+        cache_set(f'graph:{graph_id}', data, ttl=300)  # Cache 5min
         return success(data)
     except Exception as e:
         return error(str(e))

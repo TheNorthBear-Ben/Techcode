@@ -1,14 +1,163 @@
-version: '3.8'
+version: '3.9'
+
+# ═══════════════════════════════════════════════════════════════
+#  Beemint.ai — Production Stack
+#
+#  Services:
+#    nginx      — Load balancer + static file server
+#    api        — Flask API (scale: 3 replicas)
+#    worker-graph      — Celery: graph/ontology tasks
+#    worker-simulation — Celery: simulation tasks (heavy)
+#    worker-report     — Celery: report generation
+#    flower     — Celery monitoring dashboard
+#    redis      — Message broker + cache + shared state
+#    postgres   — Persistent database
+#    frontend   — Vue build (served via nginx)
+# ═══════════════════════════════════════════════════════════════
+
+x-api-common: &api-common
+  build:
+    context: .
+    dockerfile: Dockerfile.api
+  env_file: .env
+  environment:
+    - DATABASE_URL=postgresql://beemint:beemint@postgres:5432/beemint
+    - REDIS_URL=redis://redis:6379/0
+    - CELERY_BROKER_URL=redis://redis:6379/0
+    - CELERY_RESULT_BACKEND=redis://redis:6379/0
+  volumes:
+    - uploads:/app/uploads
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+  restart: unless-stopped
 
 services:
-  beemint:
-    image: beemint:latest
-    build: .
-    container_name: beemint
-    env_file: .env
+
+  # ── Nginx (entry point for all traffic) ──────────────────────
+  nginx:
+    image: nginx:alpine
     ports:
-      - "3000:3000"
-      - "5001:5001"
+      - "80:80"
+      - "443:443"
     volumes:
-      - ./uploads:/app/backend/uploads
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/ssl:/etc/nginx/ssl:ro
+      - frontend_dist:/usr/share/nginx/html:ro
+    depends_on:
+      - api
+      - frontend
     restart: unless-stopped
+
+  # ── Frontend build ───────────────────────────────────────────
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile.frontend
+    volumes:
+      - frontend_dist:/app/dist
+    restart: on-failure
+
+  # ── Flask API (3 replicas for load balancing) ────────────────
+  api:
+    <<: *api-common
+    command: gunicorn -w 4 -b 0.0.0.0:5001 --timeout 300 --keep-alive 5 "app:create_app()"
+    deploy:
+      replicas: 3
+      resources:
+        limits:
+          memory: 512M
+
+  # ── Celery Worker: Graph tasks (CPU/IO intensive) ────────────
+  worker-graph:
+    <<: *api-common
+    command: celery -A app.celery_app.celery worker
+              -Q graph
+              -c 2
+              --loglevel=info
+              -n graph@%h
+    deploy:
+      replicas: 2
+      resources:
+        limits:
+          memory: 1G
+
+  # ── Celery Worker: Simulation (very long running) ────────────
+  worker-simulation:
+    <<: *api-common
+    command: celery -A app.celery_app.celery worker
+              -Q simulation
+              -c 4
+              --loglevel=info
+              -n simulation@%h
+    deploy:
+      replicas: 4        # Scale this up for more concurrent simulations
+      resources:
+        limits:
+          memory: 2G
+
+  # ── Celery Worker: Report generation ─────────────────────────
+  worker-report:
+    <<: *api-common
+    command: celery -A app.celery_app.celery worker
+              -Q report
+              -c 3
+              --loglevel=info
+              -n report@%h
+    deploy:
+      replicas: 2
+      resources:
+        limits:
+          memory: 1G
+
+  # ── Celery Beat (scheduled tasks) ────────────────────────────
+  celery-beat:
+    <<: *api-common
+    command: celery -A app.celery_app.celery beat --loglevel=info
+    deploy:
+      replicas: 1       # Only ONE beat scheduler ever
+
+  # ── Flower (Celery monitoring UI) ────────────────────────────
+  flower:
+    <<: *api-common
+    command: celery -A app.celery_app.celery flower --port=5555
+    ports:
+      - "5555:5555"
+
+  # ── Redis ────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    command: redis-server --maxmemory 512mb --maxmemory-policy allkeys-lru --save 60 1
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  # ── PostgreSQL ───────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: beemint
+      POSTGRES_USER: beemint
+      POSTGRES_PASSWORD: beemint
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U beemint"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+
+volumes:
+  uploads:
+  frontend_dist:
+  redis_data:
+  postgres_data:

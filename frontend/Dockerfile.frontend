@@ -1,0 +1,12 @@
+FROM node:18-alpine AS builder
+
+WORKDIR /app
+COPY package*.json ./
+RUN npm install
+COPY . .
+RUN npm run build
+
+# Output dist to a named volume via a tiny alpine image
+FROM alpine:latest
+COPY --from=builder /app/dist /app/dist
+CMD ["sh", "-c", "cp -r /app/dist/* /output/ && echo 'Frontend built.'"]

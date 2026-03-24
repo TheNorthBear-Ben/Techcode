@@ -1,0 +1,27 @@
+FROM python:3.12-slim
+
+WORKDIR /app
+
+# Install system deps
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    gcc libpq-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install uv
+RUN pip install uv gunicorn
+
+# Python deps
+COPY backend/pyproject.toml ./
+RUN uv pip install --system -e ".[all]" 2>/dev/null || uv pip install --system \
+    flask flask-cors flask-sqlalchemy openai zep-cloud pymupdf \
+    charset-normalizer chardet python-dotenv pydantic \
+    celery redis sqlalchemy psycopg2-binary alembic gunicorn
+
+# App source
+COPY backend/ .
+
+# Upload dir
+RUN mkdir -p uploads
+
+EXPOSE 5001
+CMD ["gunicorn", "-w", "4", "-b", "0.0.0.0:5001", "--timeout", "300", "run:create_app()"]

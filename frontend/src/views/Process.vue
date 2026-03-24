@@ -45,6 +45,7 @@
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { graphApi } from '../api/index.js'
+import { useSSE } from '../utils/useSSE.js'
 import GraphPanel from '../components/GraphPanel.vue'
 import Step1GraphBuild from '../components/Step1GraphBuild.vue'
 
@@ -53,15 +54,26 @@ const router = useRouter()
 const route = useRoute()
 
 const viewMode = ref('split')
-const phase = ref(0) // 0=ontology, 1=building, 2=complete
+const phase = ref(0)
 const project = ref(null)
 const taskProgress = ref(0)
 const graphData = ref(null)
 const graphLoading = ref(false)
 const logs = ref([])
 
-let pollTimer = null
-let currentTaskId = null
+// SSE — replaces setInterval polling
+const { progress: sseProgress, message: sseMessage, status: sseStatus, start: startSSE } = useSSE(null, {
+  onComplete: async (data) => {
+    phase.value = 2
+    addLog('Graph construction complete ✓')
+    const proj = await graphApi.getProject(props.projectId)
+    project.value = proj.data
+    if (proj.data?.graph_id) loadGraphData(proj.data.graph_id)
+  }
+})
+
+watch(sseProgress, (pct) => { taskProgress.value = pct })
+watch(sseMessage, (msg) => { if (msg) addLog(msg) })
 
 const statusClass = computed(() => {
   if (phase.value === 2) return 'status-done'
@@ -96,71 +108,42 @@ async function loadProject() {
       phase.value = 2
       loadGraphData(res.data.graph_id)
     } else if (res.data?.build_task_id) {
+      // Connect SSE to the existing task
       phase.value = 1
-      currentTaskId = res.data.build_task_id
-      pollTask()
+      startSSE(`/api/events/progress/${res.data.build_task_id}`)
+      addLog('Reconnecting to build progress...')
     } else if (res.data?.ontology) {
       phase.value = 1
       startGraphBuild()
     } else {
-      // ontology generation in progress
       phase.value = 0
-      pollOntology()
+      addLog('Waiting for ontology generation...')
+      // Lightweight poll just for project status (SSE handles the rest)
+      const check = setInterval(async () => {
+        const r = await graphApi.getProject(props.projectId)
+        if (r.data?.build_task_id) {
+          clearInterval(check)
+          phase.value = 1
+          startSSE(`/api/events/progress/${r.data.build_task_id}`)
+        }
+      }, 3000)
     }
   } catch (e) {
     addLog(`Error: ${e.message}`)
   }
 }
 
-async function pollOntology() {
-  // Poll until ontology is generated
-  const interval = setInterval(async () => {
-    try {
-      const res = await graphApi.getProject(props.projectId)
-      project.value = res.data
-      if (res.data?.ontology) {
-        clearInterval(interval)
-        addLog('Ontology generated ✓')
-        phase.value = 1
-        startGraphBuild()
-      }
-    } catch {}
-  }, 3000)
-}
-
 async function startGraphBuild() {
   try {
     addLog('Starting graph build...')
     const res = await graphApi.buildGraph({ project_id: props.projectId })
-    currentTaskId = res.data?.task_id
-    if (currentTaskId) pollTask()
+    const taskId = res.data?.task_id
+    const streamUrl = res.data?.stream_url
+    if (streamUrl) startSSE(streamUrl)
+    else if (taskId) startSSE(`/api/events/progress/${taskId}`)
   } catch (e) {
     addLog(`Build error: ${e.message}`)
   }
-}
-
-async function pollTask() {
-  if (!currentTaskId) return
-  pollTimer = setInterval(async () => {
-    try {
-      const res = await graphApi.getTaskStatus(currentTaskId)
-      const task = res.data
-      taskProgress.value = task?.progress || 0
-      if (task?.message) addLog(task.message)
-
-      if (task?.status === 'completed') {
-        clearInterval(pollTimer)
-        phase.value = 2
-        addLog('Graph construction complete ✓')
-        const proj = await graphApi.getProject(props.projectId)
-        project.value = proj.data
-        if (proj.data?.graph_id) loadGraphData(proj.data.graph_id)
-      } else if (task?.status === 'failed') {
-        clearInterval(pollTimer)
-        addLog(`Build failed: ${task.error}`)
-      }
-    } catch {}
-  }, 4000)
 }
 
 async function loadGraphData(graphId) {
@@ -186,7 +169,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
-  if (pollTimer) clearInterval(pollTimer)
+  // SSE is cleaned up by useSSE composable via onUnmounted
 })
 </script>
 
