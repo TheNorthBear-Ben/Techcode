@@ -1,18 +1,20 @@
 version: '3.9'
 
 # ═══════════════════════════════════════════════════════════════
-#  Beemint.ai — Production Stack
+#  Beemint.ai — Production Stack (Firebase-Version)
 #
 #  Services:
-#    nginx      — Load balancer + static file server
-#    api        — Flask API (scale: 3 replicas)
-#    worker-graph      — Celery: graph/ontology tasks
-#    worker-simulation — Celery: simulation tasks (heavy)
-#    worker-report     — Celery: report generation
-#    flower     — Celery monitoring dashboard
-#    redis      — Message broker + cache + shared state
-#    postgres   — Persistent database
-#    frontend   — Vue build (served via nginx)
+#    nginx             — Load balancer + static file server
+#    api               — Flask API (3 Replicas, stateless)
+#    worker-graph      — Celery: Graph/Ontologie Tasks
+#    worker-simulation — Celery: Simulations-Tasks (schwer)
+#    worker-report     — Celery: Report-Generierung
+#    flower            — Celery Monitoring
+#    redis             — Nur noch Celery-Broker (kein Pub/Sub mehr)
+#
+#  Entfernt gegenüber vorher:
+#    postgres          ← ersetzt durch Firestore (Cloud)
+#    SSE events        ← ersetzt durch Firestore onSnapshot
 # ═══════════════════════════════════════════════════════════════
 
 x-api-common: &api-common
@@ -21,22 +23,23 @@ x-api-common: &api-common
     dockerfile: Dockerfile.api
   env_file: .env
   environment:
-    - DATABASE_URL=postgresql://beemint:beemint@postgres:5432/beemint
     - REDIS_URL=redis://redis:6379/0
     - CELERY_BROKER_URL=redis://redis:6379/0
     - CELERY_RESULT_BACKEND=redis://redis:6379/0
+    # Firebase Credentials werden über .env eingebunden
+    # FIREBASE_CREDENTIALS_PATH=/app/firebase-credentials.json
+    # FIREBASE_STORAGE_BUCKET=<project-id>.appspot.com
   volumes:
     - uploads:/app/uploads
+    - ./firebase-credentials.json:/app/firebase-credentials.json:ro
   depends_on:
-    postgres:
-      condition: service_healthy
     redis:
       condition: service_healthy
   restart: unless-stopped
 
 services:
 
-  # ── Nginx (entry point for all traffic) ──────────────────────
+  # ── Nginx (Entry Point für gesamten Traffic) ──────────────────
   nginx:
     image: nginx:alpine
     ports:
@@ -51,7 +54,7 @@ services:
       - frontend
     restart: unless-stopped
 
-  # ── Frontend build ───────────────────────────────────────────
+  # ── Frontend Build ────────────────────────────────────────────
   frontend:
     build:
       context: ./frontend
@@ -60,7 +63,7 @@ services:
       - frontend_dist:/app/dist
     restart: on-failure
 
-  # ── Flask API (3 replicas for load balancing) ────────────────
+  # ── Flask API (3 Replicas, stateless) ────────────────────────
   api:
     <<: *api-common
     command: gunicorn -w 4 -b 0.0.0.0:5001 --timeout 300 --keep-alive 5 "app:create_app()"
@@ -70,86 +73,61 @@ services:
         limits:
           memory: 512M
 
-  # ── Celery Worker: Graph tasks (CPU/IO intensive) ────────────
+  # ── Celery Worker: Graph (CPU/IO-intensiv) ────────────────────
   worker-graph:
     <<: *api-common
     command: celery -A app.celery_app.celery worker
-              -Q graph
-              -c 2
-              --loglevel=info
-              -n graph@%h
+              -Q graph -c 2 --loglevel=info -n graph@%h
     deploy:
       replicas: 2
       resources:
         limits:
           memory: 1G
 
-  # ── Celery Worker: Simulation (very long running) ────────────
+  # ── Celery Worker: Simulation (sehr lange laufend) ────────────
   worker-simulation:
     <<: *api-common
     command: celery -A app.celery_app.celery worker
-              -Q simulation
-              -c 4
-              --loglevel=info
-              -n simulation@%h
+              -Q simulation -c 4 --loglevel=info -n simulation@%h
     deploy:
-      replicas: 4        # Scale this up for more concurrent simulations
+      replicas: 4          # Erhöhen für mehr parallele Simulationen
       resources:
         limits:
           memory: 2G
 
-  # ── Celery Worker: Report generation ─────────────────────────
+  # ── Celery Worker: Report-Generierung ────────────────────────
   worker-report:
     <<: *api-common
     command: celery -A app.celery_app.celery worker
-              -Q report
-              -c 3
-              --loglevel=info
-              -n report@%h
+              -Q report -c 3 --loglevel=info -n report@%h
     deploy:
       replicas: 2
       resources:
         limits:
           memory: 1G
 
-  # ── Celery Beat (scheduled tasks) ────────────────────────────
+  # ── Celery Beat (geplante Tasks) ──────────────────────────────
   celery-beat:
     <<: *api-common
     command: celery -A app.celery_app.celery beat --loglevel=info
     deploy:
-      replicas: 1       # Only ONE beat scheduler ever
+      replicas: 1          # Immer genau 1 Instanz!
 
-  # ── Flower (Celery monitoring UI) ────────────────────────────
+  # ── Flower (Celery Monitoring UI) ────────────────────────────
   flower:
     <<: *api-common
     command: celery -A app.celery_app.celery flower --port=5555
     ports:
       - "5555:5555"
 
-  # ── Redis ────────────────────────────────────────────────────
+  # ── Redis (nur Celery-Broker, kein persistenter State mehr) ──
   redis:
     image: redis:7-alpine
-    command: redis-server --maxmemory 512mb --maxmemory-policy allkeys-lru --save 60 1
+    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru
     volumes:
       - redis_data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 3s
-      retries: 5
-    restart: unless-stopped
-
-  # ── PostgreSQL ───────────────────────────────────────────────
-  postgres:
-    image: postgres:16-alpine
-    environment:
-      POSTGRES_DB: beemint
-      POSTGRES_USER: beemint
-      POSTGRES_PASSWORD: beemint
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U beemint"]
       interval: 5s
       timeout: 3s
       retries: 5
@@ -160,4 +138,4 @@ volumes:
   uploads:
   frontend_dist:
   redis_data:
-  postgres_data:
+  # postgres_data entfernt — Daten leben jetzt in Firestore (Cloud)

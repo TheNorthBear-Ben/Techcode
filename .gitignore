@@ -1,6 +1,12 @@
 # Environment
 .env
 .env.local
+frontend/.env.local
+
+# Firebase — NIEMALS committen!
+firebase-credentials.json
+*-credentials.json
+*-service-account.json
 
 # Node
 node_modules/

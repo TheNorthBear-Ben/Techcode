@@ -1,9 +1,9 @@
 """
-Beemint.ai — Simulation Celery Tasks
-Runs in a dedicated 'simulation' queue worker.
+Beemint.ai — Simulation Celery Tasks (Firebase-Version)
 """
 from celery import shared_task
-from app.utils.redis_client import set_progress, push_event, set_sim_state
+from app.utils.firebase_progress import make_progress_fn
+from app.models.firestore_models import SimulationStore, ProgressStore
 from app.utils.logger import get_logger
 
 logger = get_logger('tasks.simulation')
@@ -12,155 +12,107 @@ logger = get_logger('tasks.simulation')
 @shared_task(bind=True, name='app.tasks.simulation_tasks.prepare_simulation',
              max_retries=1, default_retry_delay=60)
 def prepare_simulation(self, sim_id: str):
-    """
-    Prepare a simulation: read entities → generate profiles → generate config.
-    Runs in a separate worker — API stays responsive.
-    """
     job_id = self.request.id
-
-    def progress(pct, msg):
-        set_progress(job_id, pct, msg)
-        push_event(sim_id, 'progress', {'pct': pct, 'message': msg})
-        logger.info(f'[{sim_id}] {pct}% — {msg}')
+    progress = make_progress_fn(job_id, sim_id)
 
     try:
-        from app.database import db
-        from app.models.db_models import Simulation, Project
         from app.services.zep_entity_reader import ZepEntityReader
         from app.services.oasis_profile_generator import OasisProfileGenerator
         from app.services.simulation_config_generator import SimulationConfigGenerator
-        from app.services.simulation_manager import SimulationManager
-        import os
         from app.config import Config
+        import os, json
 
-        sim = db.session.get(Simulation, sim_id)
+        sim = SimulationStore.get(sim_id)
         if not sim:
-            raise ValueError(f'Simulation {sim_id} not found')
+            raise ValueError(f'Simulation {sim_id} nicht gefunden')
 
-        project = db.session.get(Project, sim.project_id)
-        ontology = project.ontology if project else {}
+        project_id = sim['project_id']
+        from app.models.firestore_models import ProjectStore
+        project = ProjectStore.get(project_id)
+        ontology = project.get('ontology', {}) if project else {}
 
-        sim.status = 'preparing'
-        sim.prepare_task_id = job_id
-        db.session.commit()
+        SimulationStore.update(sim_id, status='preparing', prepare_task_id=job_id)
 
         data_dir = os.path.join(Config.UPLOAD_FOLDER, '_simulations', sim_id)
         os.makedirs(data_dir, exist_ok=True)
 
-        # Step 1: Read entities
-        progress(5, 'Reading entities from knowledge graph...')
+        progress(5, 'Entities aus Wissensgraph lesen...')
         reader = ZepEntityReader()
-        filtered = reader.get_filtered_entities(sim.graph_id, ontology or {})
+        filtered = reader.get_filtered_entities(sim['graph_id'], ontology)
         entities = filtered.entities
-        progress(30, f'Found {len(entities)} entities')
+        progress(30, f'{len(entities)} Entities gefunden')
 
-        # Step 2: Generate profiles
-        progress(35, f'Generating {len(entities)} agent profiles...')
+        progress(35, f'{len(entities)} Agenten-Profile generieren...')
         gen = OasisProfileGenerator()
-        profiles = gen.generate_profiles(
-            entities, sim.requirement, data_dir,
-            progress_callback=lambda done, total: push_event(
-                sim_id, 'progress',
-                {'pct': 35 + int((done / max(total, 1)) * 40), 'message': f'Profile {done}/{total}'}
-            )
-        )
+        profiles = gen.generate_profiles(entities, sim['requirement'], data_dir)
 
-        sim = db.session.get(Simulation, sim_id)
-        sim.profile_count = len(profiles)
-        db.session.commit()
-        progress(75, f'Generated {len(profiles)} profiles')
+        SimulationStore.update(sim_id, profile_count=len(profiles))
+        progress(75, f'{len(profiles)} Profile generiert')
 
-        # Step 3: Generate config
-        progress(80, 'Generating simulation configuration...')
+        progress(80, 'Simulations-Konfiguration generieren...')
         config_gen = SimulationConfigGenerator()
-        sim_config = config_gen.generate(sim_id, sim.requirement, [vars(p) for p in profiles],
+        sim_config = config_gen.generate(sim_id, sim['requirement'],
+                                         [vars(p) for p in profiles],
                                          Config.SIMULATION_MAX_ROUNDS)
 
-        import json
         config_path = os.path.join(data_dir, 'sim_config.json')
         with open(config_path, 'w', encoding='utf-8') as f:
             json.dump(sim_config, f, ensure_ascii=False, indent=2)
 
-        sim = db.session.get(Simulation, sim_id)
-        sim.status = 'ready'
-        sim.twitter_ready = True
-        sim.reddit_ready = True
-        sim.config_ready = True
-        db.session.commit()
+        SimulationStore.update(sim_id,
+                               status='ready',
+                               twitter_ready=True,
+                               reddit_ready=True,
+                               config_ready=True)
 
-        progress(100, 'Preparation complete ✓')
-        push_event(sim_id, 'complete', {'simulation_id': sim_id, 'profile_count': len(profiles)})
+        ProgressStore.complete(job_id, {'simulation_id': sim_id, 'profile_count': len(profiles)})
         return {'simulation_id': sim_id, 'profile_count': len(profiles)}
 
     except Exception as exc:
-        logger.error(f'Prepare task failed for {sim_id}: {exc}')
-        set_progress(job_id, 0, str(exc), status='failed')
-        push_event(sim_id, 'error', {'message': str(exc)})
-        try:
-            from app.database import db
-            from app.models.db_models import Simulation
-            sim = db.session.get(Simulation, sim_id)
-            if sim:
-                sim.status = 'failed'
-                sim.error = str(exc)
-                db.session.commit()
-        except Exception:
-            pass
-        raise exc
+        logger.error(f'Prepare failed [{sim_id}]: {exc}')
+        ProgressStore.fail(job_id, str(exc))
+        SimulationStore.update(sim_id, status='failed', error=str(exc))
+        raise
 
 
 @shared_task(bind=True, name='app.tasks.simulation_tasks.run_simulation',
              max_retries=0, time_limit=7200)
 def run_simulation(self, sim_id: str):
-    """Run OASIS simulation — may take minutes to hours."""
     job_id = self.request.id
-
-    def progress(pct, msg):
-        set_progress(job_id, pct, msg)
-        push_event(sim_id, 'sim_progress', {'pct': pct, 'message': msg})
+    progress = make_progress_fn(job_id, sim_id)
 
     try:
-        from app.database import db
-        from app.models.db_models import Simulation
         from app.services.simulation_runner import SimulationRunner
-        from app.utils.redis_client import update_sim_counter
+        import time
 
-        sim = db.session.get(Simulation, sim_id)
+        sim = SimulationStore.get(sim_id)
         if not sim:
-            raise ValueError(f'Simulation {sim_id} not found')
+            raise ValueError(f'Simulation {sim_id} nicht gefunden')
 
-        sim.status = 'running'
-        sim.run_task_id = job_id
-        db.session.commit()
+        SimulationStore.update(sim_id, status='running', run_task_id=job_id)
 
         runner = SimulationRunner.get_or_create(sim_id)
         runner.start()
-        progress(10, 'Swarm launched...')
+        progress(10, 'Schwarm gestartet...')
 
-        import time
         while True:
             time.sleep(5)
             state = runner.run_state
-            update_sim_counter(sim_id, 'total_actions', 0)  # refresh
-            push_event(sim_id, 'sim_tick', {
-                'round': state.round,
-                'total_actions': state.total_actions,
-                'posts': state.posts,
-                'active_agents': state.active_agents,
-                'status': state.status
+            # Live-Tick auch in Firestore schreiben → Browser sieht Echtzeit-Updates
+            from app.models.firestore_models import _ref
+            _ref('simulations', sim_id).update({
+                'live_round': state.round,
+                'live_actions': state.total_actions,
+                'live_posts': state.posts,
             })
             if state.status in ('completed', 'stopped', 'failed'):
                 break
 
-        sim = db.session.get(Simulation, sim_id)
-        sim.status = runner.run_state.status
-        db.session.commit()
-
-        progress(100, f'Simulation {runner.run_state.status} ✓')
-        push_event(sim_id, 'sim_complete', {'status': runner.run_state.status})
+        SimulationStore.update(sim_id, status=runner.run_state.status)
+        ProgressStore.complete(job_id, {'simulation_id': sim_id, 'status': runner.run_state.status})
         return {'simulation_id': sim_id, 'status': runner.run_state.status}
 
     except Exception as exc:
-        logger.error(f'Run task failed for {sim_id}: {exc}')
-        push_event(sim_id, 'error', {'message': str(exc)})
-        raise exc
+        logger.error(f'Run failed [{sim_id}]: {exc}')
+        ProgressStore.fail(job_id, str(exc))
+        raise

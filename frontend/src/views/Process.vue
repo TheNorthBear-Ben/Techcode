@@ -45,7 +45,7 @@
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { graphApi } from '../api/index.js'
-import { useSSE } from '../utils/useSSE.js'
+import { useFirestoreProgress, useFirestoreDoc } from '../utils/useFirestoreProgress.js'
 import GraphPanel from '../components/GraphPanel.vue'
 import Step1GraphBuild from '../components/Step1GraphBuild.vue'
 
@@ -61,19 +61,31 @@ const graphData = ref(null)
 const graphLoading = ref(false)
 const logs = ref([])
 
-// SSE — replaces setInterval polling
-const { progress: sseProgress, message: sseMessage, status: sseStatus, start: startSSE } = useSSE(null, {
-  onComplete: async (data) => {
+// Firestore onSnapshot — ersetzt SSE und setInterval polling
+// Lauscht auf job_progress/{taskId} — wird vom Worker gepusht
+const { progress: fsProgress, message: fsMessage, start: startProgress } = useFirestoreProgress(null, {
+  onComplete: async (result) => {
     phase.value = 2
-    addLog('Graph construction complete ✓')
-    const proj = await graphApi.getProject(props.projectId)
-    project.value = proj.data
-    if (proj.data?.graph_id) loadGraphData(proj.data.graph_id)
-  }
+    addLog('Graph fertig ✓')
+    project.value = result
+    if (result?.graph_id) loadGraphData(result.graph_id)
+  },
+  onError: (err) => addLog(`Fehler: ${err}`)
 })
 
-watch(sseProgress, (pct) => { taskProgress.value = pct })
-watch(sseMessage, (msg) => { if (msg) addLog(msg) })
+// Lauscht direkt auf das Projekt-Dokument in Firestore
+const { data: fsProject } = useFirestoreDoc('projects', props.projectId)
+
+watch(fsProgress, (pct) => { taskProgress.value = pct })
+watch(fsMessage, (msg) => { if (msg) addLog(msg) })
+watch(fsProject, (p) => {
+  if (!p) return
+  project.value = p
+  if (p.status === 'ready' && phase.value < 2) {
+    phase.value = 2
+    if (p.graph_id) loadGraphData(p.graph_id)
+  }
+})
 
 const statusClass = computed(() => {
   if (phase.value === 2) return 'status-done'
@@ -108,25 +120,17 @@ async function loadProject() {
       phase.value = 2
       loadGraphData(res.data.graph_id)
     } else if (res.data?.build_task_id) {
-      // Connect SSE to the existing task
+      // Firestore onSnapshot auf den laufenden Task verbinden
       phase.value = 1
-      startSSE(`/api/events/progress/${res.data.build_task_id}`)
-      addLog('Reconnecting to build progress...')
+      startProgress(res.data.build_task_id)
+      addLog('Verbinde mit laufendem Build...')
     } else if (res.data?.ontology) {
       phase.value = 1
       startGraphBuild()
     } else {
       phase.value = 0
-      addLog('Waiting for ontology generation...')
-      // Lightweight poll just for project status (SSE handles the rest)
-      const check = setInterval(async () => {
-        const r = await graphApi.getProject(props.projectId)
-        if (r.data?.build_task_id) {
-          clearInterval(check)
-          phase.value = 1
-          startSSE(`/api/events/progress/${r.data.build_task_id}`)
-        }
-      }, 3000)
+      addLog('Warte auf Ontologie-Generierung...')
+      // fsProject-Watch übernimmt sobald der Worker Firestore updatet
     }
   } catch (e) {
     addLog(`Error: ${e.message}`)
@@ -135,14 +139,15 @@ async function loadProject() {
 
 async function startGraphBuild() {
   try {
-    addLog('Starting graph build...')
+    addLog('Graph Build starten...')
     const res = await graphApi.buildGraph({ project_id: props.projectId })
     const taskId = res.data?.task_id
-    const streamUrl = res.data?.stream_url
-    if (streamUrl) startSSE(streamUrl)
-    else if (taskId) startSSE(`/api/events/progress/${taskId}`)
+    if (taskId) {
+      // Firestore onSnapshot auf job_progress/{taskId}
+      startProgress(taskId)
+    }
   } catch (e) {
-    addLog(`Build error: ${e.message}`)
+    addLog(`Build Fehler: ${e.message}`)
   }
 }
 

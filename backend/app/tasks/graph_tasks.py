@@ -1,10 +1,11 @@
 """
-Beemint.ai — Graph Celery Tasks
-Runs in a dedicated 'graph' queue worker.
+Beemint.ai — Graph Celery Tasks (Firebase-Version)
+Progress → Firestore → Browser (onSnapshot) — kein SSE mehr nötig!
 """
 import os
 from celery import shared_task
-from app.utils.redis_client import set_progress, push_event
+from app.utils.firebase_progress import make_progress_fn
+from app.models.firestore_models import ProjectStore, ProgressStore
 from app.utils.logger import get_logger
 
 logger = get_logger('tasks.graph')
@@ -15,24 +16,18 @@ logger = get_logger('tasks.graph')
 def run_ontology_and_build(self, project_id: str, file_paths: list,
                            requirement: str):
     """
-    Full pipeline: extract text → generate ontology → build Zep graph.
-    Runs in a separate worker process — never blocks the API.
+    Pipeline: Text extrahieren → Ontologie → Zep Graph bauen.
+    Läuft im Worker, schreibt Fortschritt live in Firestore.
     """
     job_id = self.request.id
-
-    def progress(pct, msg):
-        set_progress(job_id, pct, msg)
-        push_event(project_id, 'progress', {'pct': pct, 'message': msg, 'job_id': job_id})
-        logger.info(f'[{project_id}] {pct}% — {msg}')
+    progress = make_progress_fn(job_id, project_id)
 
     try:
-        from app.database import db
-        from app.models.db_models import Project
         from app.utils.file_parser import FileParser
         from app.services.ontology_generator import OntologyGenerator
         from app.services.graph_builder import GraphBuilderService
 
-        progress(5, 'Extracting text from documents...')
+        progress(5, 'Texte aus Dokumenten extrahieren...')
         texts = []
         for fp in file_paths:
             try:
@@ -42,62 +37,52 @@ def run_ontology_and_build(self, project_id: str, file_paths: list,
 
         combined = '\n\n---\n\n'.join(texts)
 
-        # Persist extracted text
+        # Extrahierten Text speichern
         text_path = os.path.join(os.path.dirname(file_paths[0]), 'extracted_text.txt')
         with open(text_path, 'w', encoding='utf-8') as f:
             f.write(combined)
 
-        progress(15, 'Generating ontology schema...')
+        progress(15, 'Ontologie-Schema generieren...')
         gen = OntologyGenerator()
         ontology = gen.generate(texts, requirement)
 
-        # Update DB
-        project = db.session.get(Project, project_id)
-        if project:
-            project.ontology = ontology
-            project.status = 'ontology_ready'
-            db.session.commit()
+        # Firestore Update
+        ProjectStore.update(project_id, ontology=ontology, status='ontology_ready')
 
-        progress(25, 'Building knowledge graph...')
+        progress(25, 'Wissensgraph aufbauen...')
         graph_id = f'beemint_{project_id}'
-        builder = GraphBuilderService()
 
         import asyncio
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
 
+        sub_progress = make_progress_fn(job_id, project_id, base_pct=25, range_pct=70)
+
         async def build():
             from app.services.graph_builder import GraphBuilderService
             b = GraphBuilderService()
             await b._build_async(project_id, graph_id, combined, ontology,
-                                 job_id, lambda pct, msg: progress(25 + int(pct * 0.7), msg))
+                                 job_id, sub_progress)
+
         loop.run_until_complete(build())
         loop.close()
 
-        # Final DB update
-        project = db.session.get(Project, project_id)
-        if project:
-            project.graph_id = graph_id
-            project.status = 'ready'
-            project.build_task_id = job_id
-            db.session.commit()
+        # Finales Firestore Update
+        ProjectStore.update(project_id,
+                            graph_id=graph_id,
+                            status='ready',
+                            build_task_id=job_id)
 
-        progress(100, 'Graph complete ✓')
-        push_event(project_id, 'complete', {'graph_id': graph_id, 'project_id': project_id})
+        # Fertig → Browser wird automatisch durch onSnapshot benachrichtigt
+        ProgressStore.complete(job_id, {'graph_id': graph_id, 'project_id': project_id})
+        logger.info(f'Graph fertig: project={project_id} graph={graph_id}')
         return {'graph_id': graph_id, 'project_id': project_id}
 
     except Exception as exc:
-        logger.error(f'Graph task failed for {project_id}: {exc}')
-        set_progress(job_id, 0, str(exc), status='failed')
-        push_event(project_id, 'error', {'message': str(exc)})
+        logger.error(f'Graph task failed [{project_id}]: {exc}')
+        ProgressStore.fail(job_id, str(exc))
         try:
             self.retry(exc=exc)
         except self.MaxRetriesExceededError:
-            from app.database import db
-            from app.models.db_models import Project
-            p = db.session.get(Project, project_id)
-            if p:
-                p.status = 'failed'
-                p.error = str(exc)
-                db.session.commit()
+            ProjectStore.update(project_id, status='failed', error=str(exc))
         raise
